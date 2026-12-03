@@ -1,0 +1,15 @@
+# Xcode 生成物 / 编译缓存
+ChengXiang.xcodeproj/
+build/
+DerivedData/
+*.xcuserdatad
+xcuserdata/
+
+# macOS
+.DS_Store
+
+# 本地签名产物（IPA 由 CI 生成，不入库）
+Payload/
+*.ipa
+*.mobileprovision
+*.p12

@@ -1,0 +1,255 @@
+import Foundation
+import AVFoundation
+import CoreMedia
+import VideoToolbox
+import UIKit
+
+/// H.264 解码与显示。
+///
+/// 用 AVSampleBufferDisplayLayer 而不是自己管 VTDecompressionSession：
+/// 系统一层做完硬解 + 合成 + 渲染，且天然按时间戳丢帧，跟 PC 承象
+/// 「最新帧覆盖式交付」的语义一致。我们要做的只有两件事：
+///   1. 把 Annex-B（00 00 01 起始码）转成 AVCC（4 字节长度前缀）
+///   2. 缓存 SPS/PPS，喂给 layer 让它能解出第一帧和换分辨率后的帧
+final class H264Decoder {
+    let displayLayer = AVSampleBufferDisplayLayer()
+
+    /// 视频像素尺寸，触摸换算要用（letterbox 黑边不算进画面）。
+    var onVideoSize: ((CGSize) -> Void)?
+    var onLog: ((String) -> Void)?
+
+    private var formatDesc: CMVideoFormatDescription?
+    private var sps: Data?
+    private var pps: Data?
+    private var paramKey = ""
+    private var sentFirstFrame = false
+    private let queue = DispatchQueue(label: "cx.decode")
+    private var dropped = 0
+
+    init() {
+        displayLayer.videoGravity = .resizeAspect
+        displayLayer.backgroundColor = UIColor.black.cgColor
+    }
+
+    /// 网络线程调用；真正的工作丢到私有串行队列，避免卡住收包。
+    func feed(_ payload: Data) {
+        queue.async { [weak self] in
+            self?.decode(payload)
+        }
+    }
+
+    func reset() {
+        queue.async { [weak self] in
+            guard let self = self else { return }
+            self.displayLayer.flush()
+            self.formatDesc = nil
+            self.sps = nil
+            self.pps = nil
+            self.paramKey = ""
+            self.sentFirstFrame = false
+        }
+    }
+
+    private func decode(_ payload: Data) {
+        let nals = Self.splitAnnexB(payload)
+        guard !nals.isEmpty else { return }
+
+        // 先扫参数集：关键帧前 prepender 会把 SPS/PPS 拼在同一条记录里，
+        // 第一条记录也可能是 codec config 单独一条。两种都能吃到。
+        var changed = false
+        for nal in nals where nal.count > 1 {
+            let type = nal[0] & 0x1f
+            if type == 7 {
+                let d = Data(nal)
+                if d != sps { sps = d; changed = true }
+            } else if type == 8 {
+                let d = Data(nal)
+                if d != pps { pps = d; changed = true }
+            }
+        }
+
+        if changed || formatDesc == nil {
+            guard buildFormatDescription() else { return }
+        }
+        guard let desc = formatDesc else { return }
+
+        // 参数集本身不需要单独送一帧，攒够图像数据再解。
+        let vcl = nals.filter { nal in
+            guard let first = nal.first else { return false }
+            let t = first & 0x1f
+            return t == 1 || t == 5
+        }
+        guard !vcl.isEmpty else { return }
+
+        var avcc = Data()
+        for nal in vcl {
+            avcc.append(contentsOf: Self.be32(nal.count))
+            avcc.append(contentsOf: nal)
+        }
+
+        let isKey = (vcl.first?[0] ?? 0) & 0x1f == 5
+
+        // layer 忙就丢帧：远端控制宁可落后一帧，也不要越积越晚。
+        guard displayLayer.isReadyForMoreMediaData else {
+            dropped += 1
+            return
+        }
+        guard let sample = makeSampleBuffer(avcc: avcc, desc: desc, isKey: isKey) else { return }
+        displayLayer.enqueue(sample)
+    }
+
+    private func buildFormatDescription() -> Bool {
+        guard let sps = sps, let pps = pps else { return false }
+        let key = sps.base64EncodedString() + "|" + pps.base64EncodedString()
+        if key == paramKey && formatDesc != nil { return true }
+
+        var newDesc: CMVideoFormatDescription?
+        let status = sps.withUnsafeBytes { spsRaw -> OSStatus in
+            pps.withUnsafeBytes { ppsRaw -> OSStatus in
+                guard let sp = spsRaw.bindMemory(to: UInt8.self).baseAddress,
+                      let pp = ppsRaw.bindMemory(to: UInt8.self).baseAddress else {
+                    return -1
+                }
+                var pointers: [UnsafePointer<UInt8>] = [sp, pp]
+                var sizes: [Int] = [sps.count, pps.count]
+                return CMVideoFormatDescriptionCreateFromH264ParameterSets(
+                    allocator: kCFAllocatorDefault,
+                    parameterSetCount: 2,
+                    parameterSetPointers: &pointers,
+                    parameterSetSizes: &sizes,
+                    nalUnitHeaderLength: 4,
+                    formatDescriptionOut: &newDesc
+                )
+            }
+        }
+        guard status == noErr, let desc = newDesc else {
+            onLog?("SPS/PPS 无效，丢弃这一批参数集")
+            return false
+        }
+
+        let different = formatDesc != nil
+        formatDesc = desc
+        paramKey = key
+        if different {
+            displayLayer.flush()
+        }
+        let dims = CMVideoFormatDescriptionGetDimensions(desc)
+        let size = CGSize(width: Int(dims.width), height: Int(dims.height))
+        DispatchQueue.main.async { [weak self] in
+            self?.onVideoSize?(size)
+        }
+        return true
+    }
+
+    private func makeSampleBuffer(avcc: Data, desc: CMVideoFormatDescription, isKey: Bool) -> CMSampleBuffer? {
+        var block: CMBlockBuffer?
+        let allocStatus = avcc.withUnsafeBytes { raw -> OSStatus in
+            CMBlockBufferCreateWithMemoryBlock(
+                allocator: kCFAllocatorDefault,
+                memoryBlock: nil,
+                blockLength: avcc.count,
+                blockAllocator: kCFAllocatorDefault,
+                customBlockSource: nil,
+                offsetToData: 0,
+                dataLength: avcc.count,
+                memoryBlockFlags: [],
+                blockBufferOut: &block
+            )
+        }
+        guard allocStatus == noErr, let bb = block else { return nil }
+        let copyStatus = avcc.withUnsafeBytes { raw -> OSStatus in
+            guard let base = raw.baseAddress else { return -1 }
+            return CMBlockBufferReplaceDataBytes(
+                with: base, blockBuffer: bb, offsetIntoDestination: 0, dataLength: avcc.count
+            )
+        }
+        guard copyStatus == noErr else { return nil }
+
+        // PTS 必须用真实时钟。用自增计数器会把 1 秒的帧在几毫秒内放完，
+        // 现象是画面闪一下就定格。host clock 保证 60fps 的节奏是真的 60fps。
+        let now = CMClockGetTime(CMClockGetHostTimeClock())
+        var timing = CMSampleTimingInfo(
+            duration: CMTime(value: 1, timescale: 60),
+            presentationTimeStamp: now,
+            decodeTimeStamp: .invalid
+        )
+        var sampleSize = avcc.count
+        var sample: CMSampleBuffer?
+        let status = CMSampleBufferCreate(
+            allocator: kCFAllocatorDefault,
+            dataBuffer: bb,
+            dataReady: true,
+            makeDataReadyCallback: nil,
+            refcon: nil,
+            formatDescription: desc,
+            sampleCount: 1,
+            sampleTimingEntryCount: 1,
+            sampleTimingArray: &timing,
+            sampleSizeEntryCount: 1,
+            sampleSizeArray: &sampleSize,
+            sampleBufferOut: &sample
+        )
+        guard status == noErr, let sb = sample else { return nil }
+
+        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: true),
+           CFArrayGetCount(attachments) > 0 {
+            let raw = CFArrayGetValueAtIndex(attachments, 0)
+            let dict = unsafeBitCast(raw, to: CFMutableDictionary.self)
+            let boolTrue = unsafeBitCast(kCFBooleanTrue, to: UnsafeRawPointer.self)
+            if !isKey {
+                CFDictionarySetValue(
+                    dict,
+                    unsafeBitCast(kCMSampleAttachmentKey_NotSync, to: UnsafeRawPointer.self),
+                    boolTrue
+                )
+            }
+            // 只有首帧要 DisplayImmediately：让 layer 立刻起步，不等基准时间戳。
+            // 后面的帧按真实 PTS 排队，否则每帧都插队，60fps 节奏会被压成「多快收多快播」。
+            if !sentFirstFrame {
+                CFDictionarySetValue(
+                    dict,
+                    unsafeBitCast(kCMSampleAttachmentKey_DisplayImmediately, to: UnsafeRawPointer.self),
+                    boolTrue
+                )
+                sentFirstFrame = true
+            }
+        }
+        return sb
+    }
+
+    // MARK: - NAL 工具
+
+    /// 00 00 01 / 00 00 00 01 起始码切分，返回的 NAL 不含起始码。
+    static func splitAnnexB(_ data: Data) -> [[UInt8]] {
+        let bytes = [UInt8](data)
+        var nals: [[UInt8]] = []
+        var i = 0
+        var start = -1
+        while i + 2 < bytes.count {
+            let isThree = bytes[i] == 0 && bytes[i + 1] == 0 && bytes[i + 2] == 1
+            let isFour = i + 3 < bytes.count && bytes[i] == 0 && bytes[i + 1] == 0
+                && bytes[i + 2] == 0 && bytes[i + 3] == 1
+            if isThree || isFour {
+                if start >= 0 && i > start {
+                    nals.append(Array(bytes[start..<i]))
+                }
+                start = i + (isFour ? 4 : 3)
+                i = start
+            } else {
+                i += 1
+            }
+        }
+        if start >= 0 && start < bytes.count {
+            nals.append(Array(bytes[start...]))
+        }
+        return nals
+    }
+
+    private static func be32(_ value: Int) -> [UInt8] {
+        let v = UInt32(truncatingIfNeeded: value)
+        return [
+            UInt8((v >> 24) & 0xff), UInt8((v >> 16) & 0xff),
+            UInt8((v >> 8) & 0xff), UInt8(v & 0xff),
+        ]
+    }
+}

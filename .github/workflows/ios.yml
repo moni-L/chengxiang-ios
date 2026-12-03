@@ -1,0 +1,52 @@
+name: Build ChengXiang iOS (unsigned IPA)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+jobs:
+  build:
+    runs-on: macos-14
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build unsigned app
+        run: |
+          xcodebuild \
+            -project ChengXiang.xcodeproj \
+            -scheme ChengXiang \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            -quiet build
+
+      - name: Package IPA
+        run: |
+          APP=$(find build/Build/Products -maxdepth 2 -name 'ChengXiang.app' -type d | head -1)
+          if [ -z "$APP" ]; then
+            echo "找不到编译产物 ChengXiang.app"
+            find build/Build/Products -maxdepth 3 -type d | head -40
+            exit 1
+          fi
+          echo "APP=$APP"
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          zip -qry ChengXiang-unsigned.ipa Payload
+          ls -lh ChengXiang-unsigned.ipa
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: ChengXiang-unsigned-ipa
+          path: ChengXiang-unsigned.ipa
+          retention-days: 90
