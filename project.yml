@@ -13,7 +13,7 @@ targets:
     platform: iOS
     deploymentTarget: "15.0"
     sources:
-      - path: Sources
+      - Sources
     info:
       version: "0.1"
       build: 1
@@ -23,7 +23,6 @@ targets:
         NSLocalNetworkUsageDescription: "承象需要在局域网里接收素象投来的画面和控制指令。"
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
-        UILaunchScreen: {}
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
@@ -34,15 +33,15 @@ targets:
     settings:
       configs:
         Debug:
-          CODE_SIGNING_ALLOWED: NO
+          CODE_SIGNING_ALLOWED: "NO"
           SWIFT_VERSION: "5.0"
           SWIFT_STRICT_CONCURRENCY: minimal
         Release:
-          CODE_SIGNING_ALLOWED: NO
+          CODE_SIGNING_ALLOWED: "NO"
           CODE_SIGN_IDENTITY: ""
           SWIFT_VERSION: "5.0"
           SWIFT_STRICT_CONCURRENCY: minimal
       TARGETED_DEVICE_FAMILY: "1,2"
       PRODUCT_BUNDLE_IDENTIFIER: com.xaxaxax.chengxiang.ios
-      ENABLE_BITCODE: NO
-      CLANG_ENABLE_MODULES: YES
+      ENABLE_BITCODE: "NO"
+      CLANG_ENABLE_MODULES: "YES"
