@@ -15,6 +15,7 @@ targets:
     sources:
       - Sources
     info:
+      path: Info.plist
       version: "0.1"
       build: 1
       bundleID: com.xaxaxax.chengxiang.ios
