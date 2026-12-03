@@ -152,7 +152,7 @@ final class H264Decoder {
                 customBlockSource: nil,
                 offsetToData: 0,
                 dataLength: avcc.count,
-                memoryBlockFlags: [],
+                flags: CMBlockBufferFlags(0),
                 blockBufferOut: &block
             )
         }
