@@ -80,6 +80,10 @@ final class ReceiverServer {
 
     var current: Session? { lock.lock(); defer { lock.unlock() }; return session }
 
+    /// 监听是否还活着。给 AppModel 的看门狗用：切后台回来、端口被抢之后
+    /// 界面看着正常但没人 accept，只有这个值能看出来。
+    var isRunning: Bool { running }
+
     // MARK: - 生命周期
 
     func start() {
@@ -97,6 +101,13 @@ final class ReceiverServer {
                 self?.acceptLoop(self?.audioSocket) { conn, addr in self?.serveAudio(conn, addr) }
             }
         } catch {
+            // 主端口绑上了、音频端口没绑上时不能留半条命：主连接会 accept 不了，
+            // 表现为「端口开着但永远没人应答」。整个收掉，让看门狗下一轮重试。
+            mainSocket?.close()
+            mainSocket = nil
+            audioSocket?.close()
+            audioSocket = nil
+            running = false
             events?.onLog("监听失败：\(error.localizedDescription)")
         }
     }
