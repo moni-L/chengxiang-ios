@@ -5,6 +5,7 @@ struct ContentView: View {
     @StateObject private var model = AppModel()
     @State private var showControls = true
     @State private var pinDraft = ""
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         ZStack {
@@ -46,7 +47,18 @@ struct ContentView: View {
             pinDraft = model.pin
             model.start()
         }
-        .onDisappear { model.stop() }
+        // 前后台切换必须显式启停：iOS 挂起 App 之后监听端口还在，但没人 accept，
+        // 手机侧看到的是「等不到回应」。回到前台重新 bind 一次最干净。
+        .onChange(of: scenePhase) { phase in
+            switch phase {
+            case .active:
+                model.start()
+            case .background:
+                model.stop()
+            default:
+                break
+            }
+        }
     }
 
     private var topBar: some View {
@@ -118,8 +130,8 @@ struct ContentView: View {
                     HStack {
                         Text("密码")
                         TextField("", text: $pinDraft)
-                            .frame(width: 90)
-                            .font(.system(.title2, design: .monospaced))
+                            .frame(width: 140)
+                            .font(.system(size: 30, weight: .bold, design: .monospaced))
                             .textFieldStyle(.roundedBorder)
                             .keyboardType(.numberPad)
                             .onChange(of: pinDraft) { newValue in
