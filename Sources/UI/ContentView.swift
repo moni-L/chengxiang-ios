@@ -38,10 +38,6 @@ struct ContentView: View {
                 }
                 .animation(.easeOut(duration: 0.2), value: showControls)
                 .onTapGesture { showControls.toggle() }
-
-                // 诊断条：常显。收=每秒收到的帧，丢=layer 忙而丢掉的帧，入=真正交给渲染的帧，
-                // 间隔=这一秒里平均/最长的两帧间隔。丢帧数为 0 却仍然卡，说明瓶颈在手机端编码。
-                statsHud
             } else {
                 waitingView
             }
@@ -63,24 +59,6 @@ struct ContentView: View {
                 break
             }
         }
-    }
-
-    private var statsHud: some View {
-        VStack {
-            HStack {
-                Text(model.statsText)
-                    .font(.system(size: 13, weight: .semibold, design: .monospaced))
-                    .foregroundColor(.green)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(Color.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 6))
-                Spacer()
-            }
-            .padding(.leading, 16)
-            .padding(.top, showControls ? 66 : 12)
-            Spacer()
-        }
-        .allowsHitTesting(false)
     }
 
     private var topBar: some View {

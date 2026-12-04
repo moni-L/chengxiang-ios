@@ -55,21 +55,10 @@ final class AppModel: ObservableObject {
         decoder.onLog = { [weak self] text in
             DispatchQueue.main.async { self?.appendLog(text) }
         }
-        decoder.onStats = { [weak self] recv, drop, enq, flush, busy in
-            guard let self else { return }
-            let gap = self.gapMaxMs
-            let avg = self.gapCount > 0 ? self.gapSumMs / self.gapCount : 0
-            self.gapMaxMs = 0
-            self.gapSumMs = 0
-            self.gapCount = 0
-            // 收 42/s 丢 0 入 42 | 间隔 24/146ms
-            // flush 次数只在非 0 时显示，免得平时占地方。
-            let extra = (flush > 0 ? " ·刷\(flush)" : "") + (busy ? " ·层忙" : "")
-            self.statsText = String(
-                format: "收%2d 丢%2d 入%2d | 间隔 %d/%dms%@",
-                recv, drop, enq, avg, gap, extra
-            )
-        }
+        // 解码统计不再上屏。之前每秒把「收/丢/入/间隔」写进 @Published 会让整个 body
+        // 每秒重算一次，连带 VideoSurface.updateUIView 也被调用；既然右上角已经有
+        // fpsText，这条诊断条就撤了，省掉这份每秒一次的无谓开销。
+        // 需要排查时把 decoder.onStats 接回来即可（H264Decoder 那边还在统计）。
         audio.onLog = { [weak self] text in
             DispatchQueue.main.async { self?.appendLog(text) }
         }
