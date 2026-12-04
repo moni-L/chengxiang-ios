@@ -18,9 +18,10 @@ final class H264Decoder {
     var onVideoSize: ((CGSize) -> Void)?
     var onLog: ((String) -> Void)?
 
-    /// 每秒报一次：收到几条、因 layer 忙丢掉几条、真正入队几条。
-    /// 丢帧率高说明 iPad 这边解码/渲染跟不上，卡顿在接收端而不是发送端。
-    var onStats: ((_ recv: Int, _ dropped: Int, _ enqueued: Int, _ queueBusy: Bool) -> Void)?
+    /// 每秒报一次：收到几条、因 layer 忙丢掉几条、真正入队几条、中途 flush 几次。
+    /// 丢帧率高说明 iPad 这边解码/渲染跟不上，卡顿在接收端而不是发送端；
+    /// flush 次数在涨说明解码器反复出错自愈，通常是丢过关键帧。
+    var onStats: ((_ recv: Int, _ dropped: Int, _ enqueued: Int, _ flushed: Int, _ queueBusy: Bool) -> Void)?
 
     private var formatDesc: CMVideoFormatDescription?
     private var sps: Data?
@@ -34,11 +35,17 @@ final class H264Decoder {
     private var statRecv = 0
     private var statDrop = 0
     private var statEnq = 0
+    private var statFlush = 0
     private var statSince = Date()
 
     init() {
         displayLayer.videoGravity = .resizeAspect
         displayLayer.backgroundColor = UIColor.black.cgColor
+        // CALayer 的 contentsScale 不会从父层继承，默认恒为 1.0。
+        // 不显式设的话，这一层的背板只有 frame 那么大（1024×768 点 → 1024×768 像素），
+        // 2048×1536 的视频每帧都要在 GPU 上缩到一半再放大回屏幕，白白多一次全屏采样。
+        // iPad Pro 9.7（A9X）这类老机器上，这笔开销足够把 60fps 拖到 30fps 出头。
+        displayLayer.contentsScale = UIScreen.main.scale
     }
 
     /// 网络线程调用；真正的工作丢到私有串行队列，避免卡住收包。
@@ -101,18 +108,38 @@ final class H264Decoder {
 
         let isKey = (vcl.first?[0] ?? 0) & 0x1f == 5
 
-        // layer 忙就丢帧：远端控制宁可落后一帧，也不要越积越晚。
-        guard displayLayer.isReadyForMoreMediaData else {
-            dropped += 1
-            statDrop += 1
-            return
+        // layer 一旦解码出错（丢了参考帧、参数集换了）就会进 failed / requiresFlush 状态，
+        // 而且**必须 flush 才能恢复**——不 flush 的话后面每一帧都进不去，画面永久定格。
+        // 之前这里从不检查，所以只要丢过一次帧，就会一直卡到重连。
+        if displayLayer.status == .failed || displayLayer.requiresFlushToResumeDecoding {
+            displayLayer.flush()
+            sentFirstFrame = false
+            statFlush += 1
+        }
+
+        // 忙的时候怎么处理，关键帧和普通帧必须区别对待：
+        //
+        // * 关键帧（IDR）是整条参考链的起点，丢了它后面所有 P 帧都解不出来，
+        //   只能等下下个 IDR。所以关键帧再忙也要收：先 flush 清掉积压，再塞进去。
+        // * 普通帧（P）丢了只会缺一帧参考，下一个 IDR 就自愈了，直接丢掉更划算。
+        //
+        // 原来的写法是不分类型一律丢，等于主动制造「花屏 + 永久定格」。
+        if !displayLayer.isReadyForMoreMediaData {
+            if !isKey {
+                dropped += 1
+                statDrop += 1
+                return
+            }
+            displayLayer.flush()
+            sentFirstFrame = false
+            statFlush += 1
         }
         guard let sample = makeSampleBuffer(avcc: avcc, desc: desc, isKey: isKey) else { return }
         displayLayer.enqueue(sample)
         statEnq += 1
     }
 
-    /// 每秒把这一秒的收/丢/入队数报一次。`queueBusy` 是当前采样瞬间 layer 的状态，
+    /// 每秒把这一秒的收/丢/入队/flush 数报一次。`queueBusy` 是当前采样瞬间 layer 的状态，
     /// 用来区分「偶发丢一帧」和「持续跟不上」。
     private func reportStatsIfNeeded() {
         let now = Date()
@@ -121,13 +148,15 @@ final class H264Decoder {
         let recv = statRecv
         let drop = statDrop
         let enq = statEnq
+        let flush = statFlush
         statRecv = 0
         statDrop = 0
         statEnq = 0
+        statFlush = 0
         statSince = now
         let busy = !displayLayer.isReadyForMoreMediaData
         DispatchQueue.main.async { [weak self] in
-            self?.onStats?(recv, drop, enq, busy)
+            self?.onStats?(recv, drop, enq, flush, busy)
         }
     }
 
