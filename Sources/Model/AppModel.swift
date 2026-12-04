@@ -11,6 +11,8 @@ final class AppModel: ObservableObject {
     @Published var muted = false
     @Published var videoSize = CGSize.zero
     @Published var fpsText = "—"
+    /// 屏上诊断：收/丢/入队 + 这一秒里最长的帧间隔。演示时用来判断卡在哪一端。
+    @Published var statsText = "—"
 
     let decoder = H264Decoder()
     private let audio = AudioSink()
@@ -23,6 +25,12 @@ final class AppModel: ObservableObject {
     private var fpsSince = Date()
     private var started = false
     private var watchdog: Timer?
+
+    /// 帧到达间隔统计：上一次到达时刻、这一秒内的最大间隔。
+    private var lastFrameAt: Date?
+    private var gapMaxMs = 0
+    private var gapSumMs = 0
+    private var gapCount = 0
 
     init() {
         let saved = UserDefaults.standard.string(forKey: "cx.pin") ?? ""
@@ -46,6 +54,19 @@ final class AppModel: ObservableObject {
         }
         decoder.onLog = { [weak self] text in
             DispatchQueue.main.async { self?.appendLog(text) }
+        }
+        decoder.onStats = { [weak self] recv, drop, enq, busy in
+            guard let self else { return }
+            let gap = self.gapMaxMs
+            let avg = self.gapCount > 0 ? self.gapSumMs / self.gapCount : 0
+            self.gapMaxMs = 0
+            self.gapSumMs = 0
+            self.gapCount = 0
+            // 收 42/s 丢 0 入 42 | 间隔 24/146ms
+            self.statsText = String(
+                format: "收%2d 丢%2d 入%2d | 间隔 %d/%dms%s",
+                recv, drop, enq, avg, gap, busy ? " ·层忙" : ""
+            )
         }
         audio.onLog = { [weak self] text in
             DispatchQueue.main.async { self?.appendLog(text) }
@@ -144,14 +165,26 @@ extension AppModel: ReceiverEvents {
             if session == nil {
                 self.videoSize = .zero
                 self.fpsText = "—"
+                self.statsText = "—"
             }
+            self.lastFrameAt = nil
+            self.gapMaxMs = 0
+            self.gapSumMs = 0
+            self.gapCount = 0
         }
     }
 
     func onVideo(_ payload: Data) {
+        let now = Date()
+        if let last = lastFrameAt {
+            let gap = Int(now.timeIntervalSince(last) * 1000)
+            if gap > gapMaxMs { gapMaxMs = gap }
+            gapSumMs += gap
+            gapCount += 1
+        }
+        lastFrameAt = now
         decoder.feed(payload)
         frameCount += 1
-        let now = Date()
         let elapsed = now.timeIntervalSince(fpsSince)
         if elapsed >= 1 {
             let fps = Double(frameCount) / elapsed

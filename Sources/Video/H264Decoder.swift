@@ -18,6 +18,10 @@ final class H264Decoder {
     var onVideoSize: ((CGSize) -> Void)?
     var onLog: ((String) -> Void)?
 
+    /// 每秒报一次：收到几条、因 layer 忙丢掉几条、真正入队几条。
+    /// 丢帧率高说明 iPad 这边解码/渲染跟不上，卡顿在接收端而不是发送端。
+    var onStats: ((_ recv: Int, _ dropped: Int, _ enqueued: Int, _ queueBusy: Bool) -> Void)?
+
     private var formatDesc: CMVideoFormatDescription?
     private var sps: Data?
     private var pps: Data?
@@ -25,6 +29,12 @@ final class H264Decoder {
     private var sentFirstFrame = false
     private let queue = DispatchQueue(label: "cx.decode")
     private var dropped = 0
+
+    // 每秒统计用的计数器，只在 queue 上读写。
+    private var statRecv = 0
+    private var statDrop = 0
+    private var statEnq = 0
+    private var statSince = Date()
 
     init() {
         displayLayer.videoGravity = .resizeAspect
@@ -51,6 +61,8 @@ final class H264Decoder {
     }
 
     private func decode(_ payload: Data) {
+        statRecv += 1
+        defer { reportStatsIfNeeded() }
         let nals = Self.splitAnnexB(payload)
         guard !nals.isEmpty else { return }
 
@@ -92,10 +104,31 @@ final class H264Decoder {
         // layer 忙就丢帧：远端控制宁可落后一帧，也不要越积越晚。
         guard displayLayer.isReadyForMoreMediaData else {
             dropped += 1
+            statDrop += 1
             return
         }
         guard let sample = makeSampleBuffer(avcc: avcc, desc: desc, isKey: isKey) else { return }
         displayLayer.enqueue(sample)
+        statEnq += 1
+    }
+
+    /// 每秒把这一秒的收/丢/入队数报一次。`queueBusy` 是当前采样瞬间 layer 的状态，
+    /// 用来区分「偶发丢一帧」和「持续跟不上」。
+    private func reportStatsIfNeeded() {
+        let now = Date()
+        let elapsed = now.timeIntervalSince(statSince)
+        guard elapsed >= 1.0 else { return }
+        let recv = statRecv
+        let drop = statDrop
+        let enq = statEnq
+        statRecv = 0
+        statDrop = 0
+        statEnq = 0
+        statSince = now
+        let busy = !displayLayer.isReadyForMoreMediaData
+        DispatchQueue.main.async { [weak self] in
+            self?.onStats?(recv, drop, enq, busy)
+        }
     }
 
     private func buildFormatDescription() -> Bool {
