@@ -22,6 +22,7 @@ final class AppModel: ObservableObject {
     private var frameCount = 0
     private var fpsSince = Date()
     private var started = false
+    private var watchdog: Timer?
 
     init() {
         let saved = UserDefaults.standard.string(forKey: "cx.pin") ?? ""
@@ -51,14 +52,37 @@ final class AppModel: ObservableObject {
         }
         address = server.address
         server.start()
+        // 等待页/投屏中都不许自动锁屏：iOS 一旦锁屏就把 App 挂起，监听还在但没人
+        // accept，手机侧看到的正是「等不到回应」。这是用户不需要去改系统设置的修法。
+        UIApplication.shared.isIdleTimerDisabled = true
+        startWatchdog()
         appendLog("承象已就绪，在素象里输入上面的地址和密码")
     }
 
     func stop() {
+        stopWatchdog()
         server.stop()
         audio.stop()
         decoder.reset()
+        UIApplication.shared.isIdleTimerDisabled = false
         started = false
+    }
+
+    /// 每 2 秒看一次监听是否还活着。被系统收掉（切后台回来、端口被抢、
+    /// 上一次 stop 没走干净）就自己拉起来，避免「界面正常但连不上」。
+    private func startWatchdog() {
+        watchdog?.invalidate()
+        watchdog = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+            guard let self = self, self.started else { return }
+            guard !self.server.isRunning else { return }
+            self.server.start()
+            if self.server.isRunning { self.appendLog("监听已恢复") }
+        }
+    }
+
+    private func stopWatchdog() {
+        watchdog?.invalidate()
+        watchdog = nil
     }
 
     func setMuted(_ value: Bool) {
