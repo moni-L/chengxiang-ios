@@ -5,6 +5,9 @@ on:
   push:
     branches: [main, master]
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: macos-15
@@ -50,3 +53,16 @@ jobs:
           name: ChengXiang-unsigned-ipa
           path: ChengXiang-unsigned.ipa
           retention-days: 90
+
+      # 本地开发机在 Windows 上，拉 artifact 要过 api.github.com，会被代理改写。
+      # 所以额外把 IPA 推到一个单提交的 builds 分支，本地 git fetch 就能取到。
+      - name: Publish IPA to builds branch
+        run: |
+          git config user.name "ci"
+          git config user.email "ci@localhost"
+          git checkout --orphan builds
+          git rm -r --cached . -q || true
+          git add -f ChengXiang-unsigned.ipa
+          git commit -q -m "build ${GITHUB_SHA::7}"
+          git push -f origin builds
+          echo "已推送到 builds 分支"
