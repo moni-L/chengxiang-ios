@@ -19,6 +19,11 @@ enum Moon {
     static let typeIME: UInt8 = 6
     static let typeText: UInt8 = 7
     static let typeKey: UInt8 = 8
+    /// 诊断日志回传（iPad → 手机）。payload 是若干行 UTF-8 文本。
+    ///
+    /// 新增类型对老版本素象是安全的：它的读循环是 `when (record.type) { ... }`
+    /// 且没有 else 分支，未知类型会被整条读掉再静默丢弃，连接不会断。
+    static let typeLog: UInt8 = 9
 
     static let touchDown: UInt8 = 0
     static let touchMove: UInt8 = 1

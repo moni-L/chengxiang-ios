@@ -321,6 +321,16 @@ final class ReceiverServer {
         s?.send(kind: Moon.typeKey, payload: Moon.keyPayload(code: code, action: Moon.keyUp))
     }
 
+    /// 诊断日志回传。走新增的 `TYPE_LOG`，老版本素象会整条读掉再静默丢弃，不会断连。
+    /// 返回是否真的写进了 socket —— 失败说明这一批没送出去，DiagLog 会留着下轮再试。
+    @discardableResult
+    func sendLog(_ text: String) -> Bool {
+        guard let s = current, !s.closed else { return false }
+        let data = Data(text.utf8)
+        guard data.count <= 8 * 1024 else { return false }
+        return s.send(kind: Moon.typeLog, payload: data)
+    }
+
     private func swapSession(_ s: Session) {
         lock.lock()
         let old = session

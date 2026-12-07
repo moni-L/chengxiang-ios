@@ -4,13 +4,48 @@ import CoreMedia
 import VideoToolbox
 import UIKit
 
+/// 解码器每秒报一次的快照。由 AppModel 的定时器取走写进诊断日志。
+/// 故意不走 `@Published` —— 那条路每秒会让整棵 SwiftUI 视图重算一次。
+struct DecoderMetrics {
+    /// 累计收到几条、入队几条、丢了几条、入队时 layer 还忙的次数、flush 次数。
+    var recv = 0
+    var enq = 0
+    var drop = 0
+    var busy = 0
+    var flush = 0
+    /// 最近一秒的收帧率、单帧 decode() 平均耗时（毫秒）。
+    var fps = 0.0
+    var decodeMs = 0.0
+    /// 虚拟时钟相对 host clock 的偏移。正数表示 PTS 排在未来，就是抖动缓冲的深度。
+    var offsetMs = 0.0
+    /// 当前每帧推进几拍：1 = 60fps 源，2 = 30fps 源。
+    var stepTicks = 1
+    /// 面板刷新率。120Hz 和 60Hz 的判据完全不同，必须记下来。
+    var panelHz = 0
+}
+
 /// H.264 解码与显示。
 ///
 /// 用 AVSampleBufferDisplayLayer 而不是自己管 VTDecompressionSession：
-/// 系统一层做完硬解 + 合成 + 渲染，且天然按时间戳丢帧，跟 PC 承象
-/// 「最新帧覆盖式交付」的语义一致。我们要做的只有两件事：
+/// 系统一层做完硬解 + 合成 + 渲染，我们要做的只有三件事：
 ///   1. 把 Annex-B（00 00 01 起始码）转成 AVCC（4 字节长度前缀）
 ///   2. 缓存 SPS/PPS，喂给 layer 让它能解出第一帧和换分辨率后的帧
+///   3. **自己生成均匀的 PTS**（见下）
+///
+/// ## 为什么 PTS 必须自己排
+///
+/// `AVSampleBufferDisplayLayer` 严格按 PTS 在面板 vsync 上显示，不会像
+/// SurfaceFlinger 那样把歪掉的到达节奏重新排到整数拍上。旧实现把「到达时刻」
+/// 直接当 PTS，等于把网络抖动 1:1 打在屏幕上：帧间隔本来是 16.7ms，抖成 14/20ms
+/// 之后，落在 60Hz 网格上就变成有时占 1 拍、有时占 2 拍 —— 帧数一个不少，看着就是顿。
+///
+/// 现在的做法是给每帧一个**锚定到 host clock 的虚拟时钟**：
+///   * 每帧固定推进 1 拍（30fps 源推 2 拍），保证相邻 PTS 严格等距
+///   * 时钟缓慢收敛到「host + leadTargetSec」，多出来的这一段就是抖动缓冲
+///   * 领先/落后各夹 1 拍，防止突发把延迟推高、也防止攒账补课
+///
+/// 因为 PTS 始终锚在 host clock 上，**延迟不会累积**：真的跟不上时 layer 会按
+/// PTS 丢掉「已经过期」的帧，那条路径是「不显示」而不是「不解码」，参考链不受影响。
 final class H264Decoder {
     let displayLayer = AVSampleBufferDisplayLayer()
 
@@ -18,24 +53,43 @@ final class H264Decoder {
     var onVideoSize: ((CGSize) -> Void)?
     var onLog: ((String) -> Void)?
 
-    /// 每秒报一次：收到几条、因 layer 忙丢掉几条、真正入队几条、中途 flush 几次。
-    /// 丢帧率高说明 iPad 这边解码/渲染跟不上，卡顿在接收端而不是发送端；
-    /// flush 次数在涨说明解码器反复出错自愈，通常是丢过关键帧。
-    var onStats: ((_ recv: Int, _ dropped: Int, _ enqueued: Int, _ flushed: Int, _ queueBusy: Bool) -> Void)?
+    /// 抖动缓冲的目标深度。虚拟时钟会稳定停在「host + 这个值」附近。
+    ///
+    /// 12ms 是折中：能吸收局域网常见的 ±5ms 抖动，又不到一整拍（16.7ms），
+    /// 对音画同步和点击手感基本无感。
+    /// 想更顺调到 0.0167（正好一拍，延迟 +16.7ms）；想更低延迟调到 0.006。
+    /// 注意：音频走独立链路，**视频这边加多少，音画就错开多少**，别调太大。
+    private let leadTargetSec: Double = 0.012
 
     private var formatDesc: CMVideoFormatDescription?
     private var sps: Data?
     private var pps: Data?
     private var paramKey = ""
     private var sentFirstFrame = false
-    private let queue = DispatchQueue(label: "cx.decode")
-    private var dropped = 0
+    /// 解码不能掉优先级：被系统降级时帧会成串地晚到，正好放大 PTS 抖动。
+    private let queue = DispatchQueue(label: "cx.decode", qos: .userInteractive)
 
-    // 每秒统计用的计数器，只在 queue 上读写。
+    // MARK: 虚拟时钟（重定时）
+
+    private let tick = CMTime(value: 1, timescale: 60)
+    private var vclock = CMTime.invalid
+    private var lastArrival = CMTime.invalid
+    /// 到达间隔的指数平滑。用它估源帧率，比逐帧判断稳。
+    private var gapEma = 0.0
+    private var stepTicks = 1
+
+    // MARK: 统计（只在 queue 上读写，snapshot 用锁保护）
+
+    private let statLock = NSLock()
+    private var snap = DecoderMetrics()
+    private let panelHz: Int
+    private var totalRecv = 0
+    private var totalEnq = 0
+    private var totalDrop = 0
+    private var totalBusy = 0
+    private var totalFlush = 0
     private var statRecv = 0
-    private var statDrop = 0
-    private var statEnq = 0
-    private var statFlush = 0
+    private var statDecodeMs = 0.0
     private var statSince = Date()
 
     init() {
@@ -46,13 +100,25 @@ final class H264Decoder {
         // 2048×1536 的视频每帧都要在 GPU 上缩到一半再放大回屏幕，白白多一次全屏采样。
         // iPad Pro 9.7（A9X）这类老机器上，这笔开销足够把 60fps 拖到 30fps 出头。
         displayLayer.contentsScale = UIScreen.main.scale
+        panelHz = UIScreen.main.maximumFramesPerSecond
     }
 
     /// 网络线程调用；真正的工作丢到私有串行队列，避免卡住收包。
+    ///
+    /// 到达时刻**必须在这里取**。放到 decode() 里取会把队列排队时间也算进间隔，
+    /// 估出来的源帧率是错的，虚拟时钟的步长就会选错。
     func feed(_ payload: Data) {
+        let arrived = CMClockGetTime(CMClockGetHostTimeClock())
         queue.async { [weak self] in
-            self?.decode(payload)
+            self?.decode(payload, arrived: arrived)
         }
+    }
+
+    /// 给 AppModel 的定时器读，线程安全。
+    func metrics() -> DecoderMetrics {
+        statLock.lock()
+        defer { statLock.unlock() }
+        return snap
     }
 
     func reset() {
@@ -64,12 +130,27 @@ final class H264Decoder {
             self.pps = nil
             self.paramKey = ""
             self.sentFirstFrame = false
+            self.reanchor()
         }
     }
 
-    private func decode(_ payload: Data) {
+    /// 重新锚定虚拟时钟。flush 之后必须做：否则暂停几分钟再恢复时，
+    /// 时钟还停在过去，layer 会把攒下的帧一次性连放出来。
+    private func reanchor() {
+        vclock = .invalid
+        lastArrival = .invalid
+        gapEma = 0
+    }
+
+    private func decode(_ payload: Data, arrived: CMTime) {
+        let t0 = CFAbsoluteTimeGetCurrent()
+        totalRecv += 1
         statRecv += 1
-        defer { reportStatsIfNeeded() }
+        defer {
+            statDecodeMs += (CFAbsoluteTimeGetCurrent() - t0) * 1000
+            reportIfNeeded(now: arrived)
+        }
+
         let nals = Self.splitAnnexB(payload)
         guard !nals.isEmpty else { return }
 
@@ -101,6 +182,7 @@ final class H264Decoder {
         guard !vcl.isEmpty else { return }
 
         var avcc = Data()
+        avcc.reserveCapacity(payload.count + vcl.count * 4)
         for nal in vcl {
             avcc.append(contentsOf: Self.be32(nal.count))
             avcc.append(contentsOf: nal)
@@ -110,54 +192,104 @@ final class H264Decoder {
 
         // layer 一旦解码出错（丢了参考帧、参数集换了）就会进 failed / requiresFlush 状态，
         // 而且**必须 flush 才能恢复**——不 flush 的话后面每一帧都进不去，画面永久定格。
-        // 之前这里从不检查，所以只要丢过一次帧，就会一直卡到重连。
         if displayLayer.status == .failed || displayLayer.requiresFlushToResumeDecoding {
             displayLayer.flush()
             sentFirstFrame = false
-            statFlush += 1
+            reanchor()
+            totalFlush += 1
         }
 
-        // 忙的时候怎么处理，关键帧和普通帧必须区别对待：
+        // ## 忙的时候**不丢帧**
         //
-        // * 关键帧（IDR）是整条参考链的起点，丢了它后面所有 P 帧都解不出来，
-        //   只能等下下个 IDR。所以关键帧再忙也要收：先 flush 清掉积压，再塞进去。
-        // * 普通帧（P）丢了只会缺一帧参考，下一个 IDR 就自愈了，直接丢掉更划算。
+        // 旧实现在这里丢 P 帧，代价极坏：丢一帧参考链就断，后面全花，然后进 failed、
+        // flush、下一帧 DisplayImmediately 插队 —— 一个硬跳一格。而 IDR 间隔是 1 秒，
+        // 也就是说一次忙导致的丢帧，最坏能让画面停 1 秒。
         //
-        // 原来的写法是不分类型一律丢，等于主动制造「花屏 + 永久定格」。
+        // `isReadyForMoreMediaData` 只是「建议」，不是禁令。忙时照常入队，layer 自己
+        // 会消化；真的跟不上，它会按 PTS 丢掉已经过期的帧 —— 那条路径只影响**显示**，
+        // 不影响解码顺序，参考链不会断。
+        //
+        // 上一版之所以花屏，是因为它把帧留在自己的数组里再用定时器重塞，打乱了顺序。
+        // 这里永远是「来一帧、入队一帧」，顺序由串行队列保证，没有乱序的可能。
         if !displayLayer.isReadyForMoreMediaData {
-            if !isKey {
-                dropped += 1
-                statDrop += 1
-                return
-            }
-            displayLayer.flush()
-            sentFirstFrame = false
-            statFlush += 1
+            totalBusy += 1
         }
-        guard let sample = makeSampleBuffer(avcc: avcc, desc: desc, isKey: isKey) else { return }
+
+        guard let sample = makeSampleBuffer(avcc: avcc, desc: desc, isKey: isKey, host: arrived) else {
+            return
+        }
         displayLayer.enqueue(sample)
-        statEnq += 1
+        totalEnq += 1
     }
 
-    /// 每秒把这一秒的收/丢/入队/flush 数报一次。`queueBusy` 是当前采样瞬间 layer 的状态，
-    /// 用来区分「偶发丢一帧」和「持续跟不上」。
-    private func reportStatsIfNeeded() {
-        let now = Date()
-        let elapsed = now.timeIntervalSince(statSince)
-        guard elapsed >= 1.0 else { return }
-        let recv = statRecv
-        let drop = statDrop
-        let enq = statEnq
-        let flush = statFlush
-        statRecv = 0
-        statDrop = 0
-        statEnq = 0
-        statFlush = 0
-        statSince = now
-        let busy = !displayLayer.isReadyForMoreMediaData
-        DispatchQueue.main.async { [weak self] in
-            self?.onStats?(recv, drop, enq, flush, busy)
+    /// 生成这一帧的 PTS 和 duration。
+    ///
+    /// 三条约束同时满足才不会看出问题：
+    ///   1. 相邻 PTS 严格等距（用 stepTicks 控制，60fps 源 1 拍、30fps 源 2 拍）
+    ///   2. 整体贴着 host clock，不能漂（否则延迟会累积或出现补播）
+    ///   3. 步长调整必须极慢（每帧最多 2ms），否则调整本身就成了新的抖动
+    private func nextPTS(host: CMTime) -> (pts: CMTime, duration: CMTime) {
+        if !vclock.isValid {
+            vclock = host
+            lastArrival = host
+            return (vclock, tick)
         }
+
+        let gap = CMTimeGetSeconds(CMTimeSubtract(host, lastArrival))
+        lastArrival = host
+        if gap > 0 && gap < 1 {
+            gapEma = gapEma <= 0 ? gap : gapEma * 0.9 + gap * 0.1
+        }
+        // 按平滑后的到达间隔选步长：60fps → 1 拍，30fps → 2 拍，20fps → 3 拍。
+        // 固定用 1 拍是不行的：30fps 内容每帧只推进 16.7ms，而真实时间过了 33.3ms，
+        // 虚拟时钟会被下面的夹子每帧拽一次，抖动原样回来。
+        let want = gapEma > 0 ? Int((gapEma * 60).rounded()) : 1
+        stepTicks = min(max(want, 1), 4)
+
+        let base = CMTimeMultiply(tick, multiplier: Int32(stepTicks))
+        // 朝 host + leadTargetSec 缓慢收敛：每帧只修 3%，最多 2ms。
+        let target = CMTimeAdd(host, CMTime(seconds: leadTargetSec, preferredTimescale: 60_000))
+        let err = CMTimeGetSeconds(CMTimeSubtract(target, vclock))
+        let nudge = max(-0.002, min(0.002, err * 0.03))
+        vclock = CMTimeAdd(
+            vclock,
+            CMTimeAdd(base, CMTime(seconds: nudge, preferredTimescale: 600_000))
+        )
+
+        // 硬夹。领先太多说明源在爆发（压回 1 拍内，等于 1 帧的抖动缓冲）；
+        // 落后太多说明中间有空档（贴回 1 拍内，别攒着「补课」）。
+        let hi = CMTimeAdd(host, tick)
+        let lo = CMTimeSubtract(host, tick)
+        if CMTimeCompare(vclock, hi) > 0 { vclock = hi }
+        if CMTimeCompare(vclock, lo) < 0 { vclock = lo }
+        return (vclock, base)
+    }
+
+    /// 每秒把这一秒的收/丢/入队/flush/耗时和虚拟时钟偏移报一次。
+    private func reportIfNeeded(now: CMTime) {
+        let t = Date()
+        let elapsed = t.timeIntervalSince(statSince)
+        guard elapsed >= 1.0 else { return }
+
+        var m = DecoderMetrics()
+        m.recv = totalRecv
+        m.enq = totalEnq
+        m.drop = totalDrop
+        m.busy = totalBusy
+        m.flush = totalFlush
+        m.fps = Double(statRecv) / elapsed
+        m.decodeMs = statRecv > 0 ? statDecodeMs / Double(statRecv) : 0
+        m.offsetMs = vclock.isValid ? CMTimeGetSeconds(CMTimeSubtract(vclock, now)) * 1000 : 0
+        m.stepTicks = stepTicks
+        m.panelHz = panelHz
+
+        statLock.lock()
+        snap = m
+        statLock.unlock()
+
+        statRecv = 0
+        statDecodeMs = 0
+        statSince = t
     }
 
     private func buildFormatDescription() -> Bool {
@@ -194,6 +326,7 @@ final class H264Decoder {
         paramKey = key
         if different {
             displayLayer.flush()
+            reanchor()
         }
         let dims = CMVideoFormatDescriptionGetDimensions(desc)
         let size = CGSize(width: Int(dims.width), height: Int(dims.height))
@@ -203,21 +336,24 @@ final class H264Decoder {
         return true
     }
 
-    private func makeSampleBuffer(avcc: Data, desc: CMVideoFormatDescription, isKey: Bool) -> CMSampleBuffer? {
+    private func makeSampleBuffer(
+        avcc: Data,
+        desc: CMVideoFormatDescription,
+        isKey: Bool,
+        host: CMTime
+    ) -> CMSampleBuffer? {
         var block: CMBlockBuffer?
-        let allocStatus = avcc.withUnsafeBytes { raw -> OSStatus in
-            CMBlockBufferCreateWithMemoryBlock(
-                allocator: kCFAllocatorDefault,
-                memoryBlock: nil,
-                blockLength: avcc.count,
-                blockAllocator: kCFAllocatorDefault,
-                customBlockSource: nil,
-                offsetToData: 0,
-                dataLength: avcc.count,
-                flags: CMBlockBufferFlags(0),
-                blockBufferOut: &block
-            )
-        }
+        let allocStatus = CMBlockBufferCreateWithMemoryBlock(
+            allocator: kCFAllocatorDefault,
+            memoryBlock: nil,
+            blockLength: avcc.count,
+            blockAllocator: kCFAllocatorDefault,
+            customBlockSource: nil,
+            offsetToData: 0,
+            dataLength: avcc.count,
+            flags: CMBlockBufferFlags(0),
+            blockBufferOut: &block
+        )
         guard allocStatus == noErr, let bb = block else { return nil }
         let copyStatus = avcc.withUnsafeBytes { raw -> OSStatus in
             guard let base = raw.baseAddress else { return -1 }
@@ -227,12 +363,10 @@ final class H264Decoder {
         }
         guard copyStatus == noErr else { return nil }
 
-        // PTS 必须用真实时钟。用自增计数器会把 1 秒的帧在几毫秒内放完，
-        // 现象是画面闪一下就定格。host clock 保证 60fps 的节奏是真的 60fps。
-        let now = CMClockGetTime(CMClockGetHostTimeClock())
+        let (pts, duration) = nextPTS(host: host)
         var timing = CMSampleTimingInfo(
-            duration: CMTime(value: 1, timescale: 60),
-            presentationTimeStamp: now,
+            duration: duration,
+            presentationTimeStamp: pts,
             decodeTimeStamp: .invalid
         )
         var sampleSize = avcc.count
@@ -266,7 +400,7 @@ final class H264Decoder {
                 )
             }
             // 只有首帧要 DisplayImmediately：让 layer 立刻起步，不等基准时间戳。
-            // 后面的帧按真实 PTS 排队，否则每帧都插队，60fps 节奏会被压成「多快收多快播」。
+            // 后面的帧按 PTS 排队，否则每帧都插队，节奏会被压成「多快收多快播」。
             if !sentFirstFrame {
                 CFDictionarySetValue(
                     dict,
