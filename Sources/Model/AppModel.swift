@@ -84,9 +84,9 @@ final class AppModel: ObservableObject {
 
     func stop() {
         stopWatchdog()
-        // 先补发尾巴，再关 session —— 顺序反了日志就发不出去了。
+        // 先同步补发尾巴，再关 session —— 顺序反了日志就发不出去了。
         stopDiag()
-        DiagLog.shared.flushNow()
+        DiagLog.shared.flushSync()
         server.stop()
         audio.stop()
         decoder.reset()
@@ -225,9 +225,8 @@ extension AppModel: ReceiverEvents {
                 self.videoSize = .zero
                 self.fpsText = "—"
                 self.statsText = "—"
-                // 断开前把还没发出去的日志尾巴补一把（socket 这时通常已经没了，
-                // 所以真正的兜底还是每 10 秒的增量推送）。
-                DiagLog.shared.flushNow()
+                // 这里不再 flush：走到这儿 session 已经 close 了，socket 发不出去。
+                // 真正兜底的是每 10 秒的增量推送，以及 DiagLog 里的落盘。
                 DiagOverlay.shared.hide()
             }
             self.lastFrameAt = nil

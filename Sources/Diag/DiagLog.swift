@@ -78,6 +78,14 @@ final class DiagLog {
         }
     }
 
+    /// 同步版本。`stop()` 里必须用它：先 flush 再关 session，顺序反了日志就发不出去。
+    /// 只在主线程调用，不会和 diag 队列自己死锁。
+    func flushSync() {
+        queue.sync { [weak self] in
+            self?.flushIfDue(force: true)
+        }
+    }
+
     private func flushIfDue(force: Bool = false) {
         let now = Date()
         guard force || now.timeIntervalSince(lastFlush) >= flushInterval else { return }

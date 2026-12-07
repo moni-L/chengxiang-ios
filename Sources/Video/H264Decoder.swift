@@ -216,6 +216,9 @@ final class H264Decoder {
         }
 
         guard let sample = makeSampleBuffer(avcc: avcc, desc: desc, isKey: isKey, host: arrived) else {
+            // 走到这里说明连 CMSampleBuffer 都没造出来（内存不足之类），
+            // 是真的丢了一帧。正常情况下这个数应该恒为 0。
+            totalDrop += 1
             return
         }
         displayLayer.enqueue(sample)
