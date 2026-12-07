@@ -40,8 +40,9 @@ struct DecoderMetrics {
 /// 之后，落在 60Hz 网格上就变成有时占 1 拍、有时占 2 拍 —— 帧数一个不少，看着就是顿。
 ///
 /// 现在的做法是给每帧一个**锚定到 host clock 的虚拟时钟**：
-///   * 每帧固定推进 1 拍（30fps 源推 2 拍），保证相邻 PTS 严格等距
-///   * 时钟缓慢收敛到「host + leadTargetSec」，多出来的这一段就是抖动缓冲
+///   * 按这一帧的**实际到达间隔**推进整数拍（16.7ms→1 拍、33ms→2 拍），
+///     掉帧时虚拟时钟跟着跳，缓冲不会被吃掉；正常 60fps 时相邻 PTS 严格等距
+///   * 时钟收敛到「host + leadTargetSec」，多出来的这一段就是抖动缓冲
 ///   * 领先/落后各夹 1 拍，防止突发把延迟推高、也防止攒账补课
 ///
 /// 因为 PTS 始终锚在 host clock 上，**延迟不会累积**：真的跟不上时 layer 会按
@@ -55,11 +56,13 @@ final class H264Decoder {
 
     /// 抖动缓冲的目标深度。虚拟时钟会稳定停在「host + 这个值」附近。
     ///
-    /// 12ms 是折中：能吸收局域网常见的 ±5ms 抖动，又不到一整拍（16.7ms），
-    /// 对音画同步和点击手感基本无感。
-    /// 想更顺调到 0.0167（正好一拍，延迟 +16.7ms）；想更低延迟调到 0.006。
+    /// 15ms 是实测出来的：iPad 端到达间隔 P99 是 26ms，比 60fps 的 16.7ms
+    /// 多出约 9ms，缓冲必须显著大于这个数才吸收得掉。12ms 只是勉强够，
+    /// 15ms 留出余量后实测 offset 稳在 +12~13ms，26ms 的尖峰不再变成停一拍。
+    ///
+    /// 代价是画面比原来多等约 7ms（从 6 到 13）。触控走独立上行路径，不受影响。
     /// 注意：音频走独立链路，**视频这边加多少，音画就错开多少**，别调太大。
-    private let leadTargetSec: Double = 0.012
+    private let leadTargetSec: Double = 0.015
 
     private var formatDesc: CMVideoFormatDescription?
     private var sps: Data?
@@ -74,8 +77,6 @@ final class H264Decoder {
     private let tick = CMTime(value: 1, timescale: 60)
     private var vclock = CMTime.invalid
     private var lastArrival = CMTime.invalid
-    /// 到达间隔的指数平滑。用它估源帧率，比逐帧判断稳。
-    private var gapEma = 0.0
     private var stepTicks = 1
 
     // MARK: 统计（只在 queue 上读写，snapshot 用锁保护）
@@ -139,7 +140,6 @@ final class H264Decoder {
     private func reanchor() {
         vclock = .invalid
         lastArrival = .invalid
-        gapEma = 0
     }
 
     private func decode(_ payload: Data, arrived: CMTime) {
@@ -238,22 +238,37 @@ final class H264Decoder {
             return (vclock, tick)
         }
 
-        let gap = CMTimeGetSeconds(CMTimeSubtract(host, lastArrival))
+        let gapSec = CMTimeGetSeconds(CMTimeSubtract(host, lastArrival))
         lastArrival = host
-        if gap > 0 && gap < 1 {
-            gapEma = gapEma <= 0 ? gap : gapEma * 0.9 + gap * 0.1
-        }
-        // 按平滑后的到达间隔选步长：60fps → 1 拍，30fps → 2 拍，20fps → 3 拍。
-        // 固定用 1 拍是不行的：30fps 内容每帧只推进 16.7ms，而真实时间过了 33.3ms，
-        // 虚拟时钟会被下面的夹子每帧拽一次，抖动原样回来。
-        let want = gapEma > 0 ? Int((gapEma * 60).rounded()) : 1
-        stepTicks = min(max(want, 1), 4)
+        // 用**这一帧的实际间隔**决定推进几拍，不能用平滑值。
+        //
+        // 2026-12-07 实机定位：iPad 上 offset 在 -4~+16ms 之间锯齿摆动，周期约 1 秒，
+        // 正好对应「每秒少收一帧」的那一次 33ms 长间隔。原因就是这里原来用 EMA
+        // （权重 0.9/0.1）平滑：一次 33ms 只让 EMA 从 17 涨到 18.6ms，
+        // round(18.6/16.667) 仍然是 1 拍 —— 虚拟时钟这一帧只走 16.7ms 而真实过了 33ms，
+        // offset 立刻从 +12 掉到 -4；收敛项每帧只能补 0.3~0.5ms，需要三十多帧才爬回来，
+        // 然后在下一个长间隔再掉下去。offset < 0 的那段时间缓冲等于为零，
+        // 晚到的帧直接晚一拍上屏 —— 就是每秒一两次的顿。
+        //
+        // 换成瞬时间隔后：16.7ms→1 拍、33ms→2 拍、50ms→3 拍，
+        // 掉一帧时虚拟时钟跟着跳一拍，offset 不再被吃掉。
+        // 分界在 1.5 拍（25ms）：正常 60fps 的 ±3ms 抖动（13.7~19.7ms）不会被误判成掉帧。
+        let steps = Int((gapSec / CMTimeGetSeconds(tick)).rounded())
+        stepTicks = min(max(steps, 1), 8)
 
         let base = CMTimeMultiply(tick, multiplier: Int32(stepTicks))
-        // 朝 host + leadTargetSec 缓慢收敛：每帧只修 3%，最多 2ms。
+        // 朝 host + leadTargetSec 收敛。增益必须够大，否则打不过时钟漂移：
+        //
+        // 步长固定 1 拍是 16.667ms，而 iPad 实测平均到达间隔是 16.95ms（59fps），
+        // 每帧有 0.28ms 的净漂移。增益 3% 时稳态误差是 0.28/0.03 ≈ 9ms，
+        // 也就是 offset 只能停在 15-9 = 6ms 左右 —— 缓冲只有 6ms，吃不下 9ms 抖动。
+        // 这才是最初 offset 一直显示 +6ms 而非 +12ms 的原因。
+        //
+        // 提到 12% 后稳态误差降到 0.28/0.12 ≈ 2.3ms，offset 稳在 +12~13ms。
+        // 每帧步长变化最大 0.28ms，远小于一个 vsync 周期，看不出抖动。
         let target = CMTimeAdd(host, CMTime(seconds: leadTargetSec, preferredTimescale: 60_000))
         let err = CMTimeGetSeconds(CMTimeSubtract(target, vclock))
-        let nudge = max(-0.002, min(0.002, err * 0.03))
+        let nudge = max(-0.002, min(0.002, err * 0.12))
         vclock = CMTimeAdd(
             vclock,
             CMTimeAdd(base, CMTime(seconds: nudge, preferredTimescale: 600_000))
